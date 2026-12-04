@@ -15,7 +15,7 @@ rustPlatform.buildRustPackage {
   buildInputs = [ (if libgbm != null then libgbm else mesa) ];
 
   meta = {
-    description = "Live-preview Alt+Tab window switcher for the COSMIC desktop";
+    description = "Live-preview Alt+Tab window switcher for the COSMIC desktop and niri";
     homepage = "https://github.com/Sigma-studios/pivot";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

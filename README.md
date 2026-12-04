@@ -1,6 +1,6 @@
 # pivot
 
-A Windows-style Alt+Tab switcher for the **COSMIC** desktop: a grid of **live window previews**
+A Windows-style Alt+Tab switcher for the **COSMIC** desktop and **niri**: a grid of **live window previews**
 that update at your monitor's refresh rate, with the preview pixels kept entirely on the GPU.
 
 ![pivot mockup](docs/mockup.png)
@@ -25,7 +25,7 @@ showing the grid, like Windows does.
 | State  | Cost |
 |--------|------|
 | Idle   | One sleeping process blocked in `poll()`. It only tracks the window list and most-recently-used (MRU) order from Wayland events. No timers, no rendering, no GPU memory. |
-| Open   | Each window is captured with `ext-image-copy-capture-v1` into a **GBM dmabuf** (a GPU-to-GPU blit done by the compositor). That same buffer is attached to a `wl_subsurface` and scaled with `wp_viewport`, so COSMIC downsamples it during its normal composite pass. Window pixels never reach the CPU or this process. |
+| Open   | Each window is captured with `ext-image-copy-capture-v1` into a **GBM dmabuf** (a GPU-to-GPU blit done by the compositor). That same buffer is attached to a `wl_subsurface` and scaled with `wp_viewport`, so the compositor downsamples it during its normal composite pass. Window pixels never reach the CPU or this process. |
 | Closed | Every capture session, buffer and surface is destroyed, so all the VRAM is freed. |
 
 **Frame rate:** a window gets a new frame only when it actually redraws (the compositor reports
@@ -44,6 +44,8 @@ shared-memory capture for that window automatically. That fallback works but is 
   `zcosmic_toplevel_info_v1` v2+, `zcosmic_toplevel_manager_v1`, `zwlr_layer_shell_v1`,
   `ext_image_copy_capture_manager_v1` and `ext_foreign_toplevel_image_capture_source_manager_v1`.
   Without the two capture globals, pivot still works but shows icons instead of previews.
+- Or niri (see [niri](#niri)). Previews need per-window `ext-image-copy-capture`, which niri
+  gained after 26.04 (main branch from commit `59351300`); niri 26.04 itself gets icons only.
 - Building from source: Rust ≥ 1.88 and libgbm (`sudo apt install libgbm-dev` on Pop!_OS).
 
 ## Install
@@ -130,6 +132,27 @@ to `~/.config/cosmic/com.system76.CosmicSettings.Shortcuts/v1/custom` (RON):
 
 To get COSMIC's own switcher back, remove those lines (or run `pivot remove-shortcuts`).
 
+### niri
+
+pivot picks niri automatically when the COSMIC protocols are missing and `$NIRI_SOCKET` is set.
+The window list and previews use the same ext protocols as on COSMIC; focus order, switching and
+closing go through niri's IPC socket. Add the bindings to your niri config (`~/.config/niri/config.kdl`):
+
+```kdl
+spawn-at-startup "pivot" "daemon"
+
+binds {
+    Alt+Tab       { spawn "pivot" "next"; }
+    Alt+Shift+Tab { spawn "pivot" "prev"; }
+}
+```
+
+These take precedence over niri's own recent-windows switcher, which keeps its other bindings
+(Mod+Tab, and Alt/Mod+\` for the focused app's windows) unless you bind those too or turn it off
+with `recent-windows { off; }`. `Mod+Tab` and `Mod+Shift+Tab` can run pivot the same way. As on COSMIC, the
+switcher takes the keyboard while open, so releasing Alt switches and the other keys work as
+listed above. `setup-shortcuts` and the NixOS module's shortcut options are COSMIC-only.
+
 ## Commands
 
 `pivot daemon [--ensure-shortcuts] | next | prev | show | toggle | hide | quit | setup-shortcuts [CMD] | remove-shortcuts [CMD]`
@@ -140,7 +163,7 @@ switcher that doesn't close when you release Alt, which suits mouse or gesture b
 ## Configuration
 
 See [`dist/config.toml`](dist/config.toml). The file is re-read every time the switcher opens.
-Colors follow COSMIC's dark/light mode and accent color unless you override them.
+Colors follow COSMIC's dark/light mode and accent color unless you override them (dark elsewhere).
 
 The default look is no panel, a dimmed desktop and a glowing selection. The look is fully
 configurable: panel opacity, outline, per-window cards, five selection styles, and contrast aids
@@ -173,6 +196,7 @@ dmabuf capture falls back to shared memory.
 | `src/layout.rs` | Grid layout (uniform height, aspect-correct widths, balanced rows) |
 | `src/render.rs` | Switcher chrome drawing (tiny-skia + cosmic-text) |
 | `src/icons.rs` | app_id → .desktop → icon theme → pixmap |
+| `src/niri.rs` | niri backend: focus order, activation and closing over niri's IPC socket |
 | `src/ipc.rs` | Control socket (`$XDG_RUNTIME_DIR/pivot-$WAYLAND_DISPLAY.sock`) |
 | `src/shortcuts.rs` | `setup-shortcuts`: merges bindings into COSMIC's RON shortcut file |
 | `nix/` | Nix package and NixOS module |

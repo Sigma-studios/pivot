@@ -74,6 +74,7 @@ use crate::capture::{Capture, Constraints, Slot};
 use crate::config::{Config, Palette};
 use crate::ipc::Command;
 use crate::layout::{self, Layout, Rect};
+use crate::niri::Niri;
 use crate::render::{Item, Renderer};
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -125,6 +126,8 @@ const BTN_MIDDLE: u32 = 0x112;
 pub struct Toplevel {
     pub ext: ExtForeignToplevelHandleV1,
     pub cosmic: Option<ZcosmicToplevelHandleV1>,
+    /// The ext handle's compositor-specific identifier (niri: its IPC window id).
+    pub identifier: String,
     pub title: String,
     pub app_id: String,
     pub activated: bool,
@@ -223,6 +226,29 @@ impl Overlay {
     }
 }
 
+/// Who provides window state, MRU order, activation and closing. The window list and previews
+/// come from the ext protocols either way.
+enum Backend {
+    /// cosmic-comp's toplevel-info (activated/minimized state, geometry) and toplevel-management.
+    Cosmic { info: ZcosmicToplevelInfoV1, manager: ZcosmicToplevelManagerV1 },
+    /// niri IPC, keyed by the ext handle identifier (= niri window id).
+    Niri(Niri),
+}
+
+impl Backend {
+    fn detect(globals: &GlobalList, qh: &QueueHandle<App>) -> Res<Self> {
+        let has_cosmic = globals.contents().with_list(|l| l.iter().any(|g| g.interface == ZcosmicToplevelInfoV1::interface().name));
+        if !has_cosmic && std::env::var_os("NIRI_SOCKET").is_some() {
+            let niri = Niri::connect().map_err(|e| format!("cannot connect to niri IPC ($NIRI_SOCKET): {e}"))?;
+            log::info!("using the niri backend");
+            return Ok(Self::Niri(niri));
+        }
+        let info: ZcosmicToplevelInfoV1 = need(globals, qh, 2..=3, "window state")?;
+        let manager: ZcosmicToplevelManagerV1 = need(globals, qh, 1..=4, "window activation")?;
+        Ok(Self::Cosmic { info, manager })
+    }
+}
+
 pub struct App {
     qh: QueueHandle<App>,
     compositor: WlCompositor,
@@ -240,8 +266,7 @@ pub struct App {
     cursor_device: Option<WpCursorShapeDeviceV1>,
     pointer_pos: Option<(f32, f32)>,
     _toplevel_list: ExtForeignToplevelListV1,
-    cosmic_info: ZcosmicToplevelInfoV1,
-    cosmic_manager: ZcosmicToplevelManagerV1,
+    backend: Backend,
     capture_mgr: Option<ExtImageCopyCaptureManagerV1>,
     source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
 
@@ -289,8 +314,7 @@ impl App {
         let viewporter: WpViewporter = need(globals, qh, 1..=1, "scaled previews")?;
         let layer_shell: ZwlrLayerShellV1 = need(globals, qh, 3..=4, "overlay surface")?;
         let toplevel_list: ExtForeignToplevelListV1 = need(globals, qh, 1..=1, "window list")?;
-        let cosmic_info: ZcosmicToplevelInfoV1 = need(globals, qh, 2..=3, "window state")?;
-        let cosmic_manager: ZcosmicToplevelManagerV1 = need(globals, qh, 1..=4, "window activation")?;
+        let backend = Backend::detect(globals, qh)?;
         let seat: Option<WlSeat> = globals.bind(qh, 1..=8, ()).ok();
         let fractional_mgr = globals.bind(qh, 1..=1, ()).ok();
         let dmabuf = globals.bind(qh, 3..=4, ()).ok();
@@ -323,8 +347,7 @@ impl App {
             cursor_device: None,
             pointer_pos: None,
             _toplevel_list: toplevel_list,
-            cosmic_info,
-            cosmic_manager,
+            backend,
             capture_mgr,
             source_mgr,
             toplevels: HashMap::new(),
@@ -349,16 +372,23 @@ impl App {
                 let d = d.saturating_duration_since(Instant::now());
                 Timespec { tv_sec: d.as_secs() as _, tv_nsec: d.subsec_nanos() as _ }
             });
-            let (wl_ready, ipc_ready) = {
+            let (wl_ready, ipc_ready, niri_ready) = {
                 let wl_fd = guard.connection_fd();
-                let mut fds = [PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(listener, PollFlags::IN)];
+                let mut fds = vec![PollFd::new(&wl_fd, PollFlags::IN), PollFd::new(listener, PollFlags::IN)];
+                if let Backend::Niri(niri) = &self.backend {
+                    fds.push(PollFd::from_borrowed_fd(niri.fd(), PollFlags::IN));
+                }
                 match poll(&mut fds, timeout.as_ref()) {
                     Ok(_) => {}
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(e) => return Err(e.into()),
                 }
                 let bad = PollFlags::ERR | PollFlags::HUP;
-                (fds[0].revents().intersects(PollFlags::IN | bad), fds[1].revents().contains(PollFlags::IN))
+                (
+                    fds[0].revents().intersects(PollFlags::IN | bad),
+                    fds[1].revents().contains(PollFlags::IN),
+                    fds.get(2).is_some_and(|f| f.revents().intersects(PollFlags::IN | bad)),
+                )
             };
             if wl_ready {
                 match guard.read() {
@@ -368,6 +398,11 @@ impl App {
                 }
             } else {
                 drop(guard);
+            }
+            if niri_ready {
+                if let Backend::Niri(niri) = &mut self.backend {
+                    niri.dispatch().map_err(|e| format!("niri IPC: {e}"))?;
+                }
             }
             if ipc_ready {
                 self.accept_ipc(listener);
@@ -463,12 +498,16 @@ impl App {
         self.renderer.icons.set_theme(self.cfg.icon_theme.clone());
         self.renderer.icons.refresh_desktop_index();
 
-        let keys: Vec<Key> = self
+        let mut keys: Vec<Key> = self
             .mru
             .iter()
             .filter(|k| self.toplevels.get(k).is_some_and(|t| self.cfg.include_minimized || !t.minimized))
             .cloned()
             .collect();
+        if let Backend::Niri(niri) = &self.backend {
+            // Stable sort: windows niri hasn't reported yet keep the order they appeared in.
+            keys.sort_by_key(|k| niri_id(&self.toplevels[k]).map_or(usize::MAX, |id| niri.recency(id)));
+        }
         if keys.is_empty() {
             log::info!("no windows to switch to");
             return;
@@ -588,11 +627,19 @@ impl App {
             return;
         };
         self.hide();
-        if let (Some(t), Some(seat)) = (self.toplevels.get(&key), self.seat.as_ref()) {
-            if let Some(c) = &t.cosmic {
-                self.cosmic_manager.activate(c, seat);
-                // Optimistic MRU bump; the compositor's activated state confirms it shortly.
-                self.touch_mru(&key);
+        let Some(t) = self.toplevels.get(&key) else { return };
+        match &mut self.backend {
+            Backend::Cosmic { manager, .. } => {
+                if let (Some(c), Some(seat)) = (&t.cosmic, self.seat.as_ref()) {
+                    manager.activate(c, seat);
+                    // Optimistic MRU bump; the compositor's activated state confirms it shortly.
+                    self.touch_mru(&key);
+                }
+            }
+            Backend::Niri(niri) => {
+                if let Some(id) = niri_id(t) {
+                    niri.focus(id);
+                }
             }
         }
     }
@@ -600,9 +647,27 @@ impl App {
     fn close_selected(&mut self, idx: Option<usize>) {
         let Some(ov) = self.overlay.as_ref() else { return };
         let Some(e) = ov.entries.get(idx.unwrap_or(ov.selected)) else { return };
-        if let Some(c) = self.toplevels.get(&e.key).and_then(|t| t.cosmic.as_ref()) {
-            // The entry disappears when the compositor reports the window closed.
-            self.cosmic_manager.close(c);
+        let Some(t) = self.toplevels.get(&e.key) else { return };
+        // The entry disappears when the compositor reports the window closed.
+        match &self.backend {
+            Backend::Cosmic { manager, .. } => {
+                if let Some(c) = &t.cosmic {
+                    manager.close(c);
+                }
+            }
+            Backend::Niri(niri) => {
+                if let Some(id) = niri_id(t) {
+                    niri.close(id);
+                }
+            }
+        }
+    }
+
+    fn window_size(&self, key: &Key) -> Option<(i32, i32)> {
+        let t = self.toplevels.get(key)?;
+        match &self.backend {
+            Backend::Cosmic { .. } => t.size,
+            Backend::Niri(niri) => niri.size(niri_id(t)?),
         }
     }
 
@@ -682,7 +747,7 @@ impl App {
                     .as_ref()
                     .and_then(Capture::aspect)
                     .or_else(|| {
-                        let (w, h) = self.toplevels.get(&e.key)?.size?;
+                        let (w, h) = self.window_size(&e.key)?;
                         (w > 0 && h > 0).then(|| w as f32 / h as f32)
                     })
                     .unwrap_or(16.0 / 9.0)
@@ -1028,6 +1093,11 @@ impl App {
     }
 }
 
+/// niri's window id for a toplevel (its ext handle identifier).
+fn niri_id(t: &Toplevel) -> Option<u64> {
+    t.identifier.parse().ok()
+}
+
 /// Attach a captured buffer to its preview subsurface. COSMIC scales it via the viewport while
 /// compositing, so the downscale happens in the compositor's GPU pass.
 fn present(surface: WlSurface, viewport: &WpViewport, placed: Option<Rect>, cap: &mut Capture, slot: usize) {
@@ -1270,12 +1340,16 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for App {
     ) {
         if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event {
             let key = Key(toplevel.id());
-            let cosmic = Some(state.cosmic_info.get_cosmic_toplevel(&toplevel, qh, key.clone()));
+            let cosmic = match &state.backend {
+                Backend::Cosmic { info, .. } => Some(info.get_cosmic_toplevel(&toplevel, qh, key.clone())),
+                Backend::Niri(_) => None,
+            };
             state.toplevels.insert(
                 key.clone(),
                 Toplevel {
                     ext: toplevel,
                     cosmic,
+                    identifier: String::new(),
                     title: String::new(),
                     app_id: String::new(),
                     activated: false,
@@ -1306,6 +1380,11 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for App {
             ext_foreign_toplevel_handle_v1::Event::Title { title } => {
                 if let Some(t) = state.toplevels.get_mut(&key) {
                     t.title = title;
+                }
+            }
+            ext_foreign_toplevel_handle_v1::Event::Identifier { identifier } => {
+                if let Some(t) = state.toplevels.get_mut(&key) {
+                    t.identifier = identifier;
                 }
             }
             ext_foreign_toplevel_handle_v1::Event::AppId { app_id } => {

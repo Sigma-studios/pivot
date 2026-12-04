@@ -1,5 +1,5 @@
 {
-  description = "pivot: live-preview Alt+Tab window switcher for the COSMIC desktop";
+  description = "pivot: live-preview Alt+Tab window switcher for the COSMIC desktop and niri";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

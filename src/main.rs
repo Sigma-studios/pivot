@@ -1,4 +1,4 @@
-//! pivot — a live-preview Alt+Tab switcher for the COSMIC desktop.
+//! pivot — a live-preview Alt+Tab switcher for the COSMIC desktop and niri.
 
 mod app;
 mod buffers;
@@ -7,13 +7,14 @@ mod config;
 mod icons;
 mod ipc;
 mod layout;
+mod niri;
 mod render;
 mod shortcuts;
 
 use ipc::Command;
 
 const USAGE: &str = "\
-pivot — live-preview window switcher for COSMIC
+pivot — live-preview window switcher for COSMIC and niri
 
 USAGE:
     pivot daemon [--ensure-shortcuts]
