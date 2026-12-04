@@ -765,6 +765,11 @@ impl App {
             if e.placed.map(|p| (p.w, p.h)) != Some((r.w, r.h)) {
                 e.viewport.set_destination(r.w as i32, r.h as i32);
                 e.surface.commit();
+            } else if e.placed.map(|p| (p.x, p.y)) != Some((r.x, r.y)) {
+                // smithay (cosmic-comp, niri) applies a desync subsurface's new position on that
+                // subsurface's own commit, not the parent's. Without this, the preview of a
+                // window that isn't redrawing stays put when the grid reflows.
+                e.surface.commit();
             }
             e.placed = Some(r);
         }
